@@ -10,24 +10,18 @@ Usage: python3 gpu_ml_sentiment.py [--n 10000] [--batch 128] [--watts 70]
 import argparse
 import time
 
-from common import make_corpus, report
-
-
-def gpu_power_watts():
-    try:
-        import pynvml
-        pynvml.nvmlInit()
-        h = pynvml.nvmlDeviceGetHandleByIndex(0)
-        return pynvml.nvmlDeviceGetPowerUsage(h) / 1000.0
-    except Exception:
-        return None
+from common import (CpuPowerSampler, PowerSampler, make_corpus,
+                    measure_idle_baselines, report_system)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=10000)
     ap.add_argument("--batch", type=int, default=128)
-    ap.add_argument("--watts", type=float, default=70.0)
+    ap.add_argument("--watts", type=float, default=None,
+                    help="fallback only, used if power sampling unavailable")
+    ap.add_argument("--idle-seconds", type=float, default=8.0,
+                    help="idle baseline window before the run")
     args = ap.parse_args()
 
     import torch
@@ -48,6 +42,13 @@ def main():
                 max_length=128, return_tensors="pt").to(device)
         model(**b)
 
+    print(f"Sampling idle baseline for {args.idle_seconds:.0f}s...")
+    cpu_idle, gpu_idle = measure_idle_baselines(args.idle_seconds)
+
+    # Tokenizing and feeding the GPU is real CPU work; sample both sides.
+    cpu_sampler, gpu_sampler = CpuPowerSampler(), PowerSampler()
+    cpu_sampler.start()
+    gpu_sampler.start()
     t0 = time.perf_counter()
     correct = 0
     with torch.no_grad():
@@ -61,10 +62,13 @@ def main():
     if device == "cuda":
         torch.cuda.synchronize()
     dt = time.perf_counter() - t0
+    cpu_sampler.stop()
+    gpu_sampler.stop()
 
-    watts = gpu_power_watts() or args.watts
-    report(f"GPU+ML (DistilBERT, {device}, batch={args.batch})",
-           args.n, dt, watts, correct)
+    report_system(f"GPU+ML (DistilBERT, {device}, batch={args.batch})",
+                  args.n, dt, correct,
+                  cpu_stats=cpu_sampler.stats, cpu_idle=cpu_idle,
+                  gpu_stats=gpu_sampler.stats, gpu_idle=gpu_idle)
 
 
 if __name__ == "__main__":

@@ -1,36 +1,41 @@
 """Approach 3: GPU + LLM -- classify each review with a prompted LLM.
 
-Works against any OpenAI-compatible endpoint (llama.cpp server, vLLM,
-Ollama, or a cloud API). Measures throughput; energy is real NVML power
-if you host the model locally, else modeled from published J/token
-figures via --joules-per-token.
+Works against any OpenAI-compatible endpoint (Ollama, llama.cpp server,
+vLLM, or a cloud API).
+
+Power is SAMPLED THROUGHOUT the run (pynvml if present, else nvidia-smi
+subprocess) and averaged. The previous version took a single instantaneous
+reading and otherwise fell back to a hardcoded --watts 300, which on a
+laptop GPU drawing ~10 W produced a headline figure ~30x too high. If no
+sampling source is available the output is explicitly labelled ASSUMED.
 
 Usage:
-  python3 gpu_llm_sentiment.py --base-url http://localhost:8000/v1 \
-      --model llama-3.1-8b-instruct [--n 200] [--watts 300]
-  python3 gpu_llm_sentiment.py --estimate-only --n 200   # no server needed
+  python gpu_llm_sentiment.py --base-url http://127.0.0.1:11434/v1 \
+      --model llama3.2:3b --n 300
+  python gpu_llm_sentiment.py ... --concurrency 8   # batched serving
+  python gpu_llm_sentiment.py --estimate-only --n 300
 """
 
 import argparse
 import json
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
-from common import make_corpus, report
+from common import (CpuPowerSampler, PowerSampler, make_corpus,
+                    measure_idle_baselines, report_system)
 
 PROMPT = ("Classify the sentiment of this product review as exactly one "
           "word, POSITIVE or NEGATIVE.\n\nReview: {text}\n\nAnswer:")
 
-# ~4 chars/token heuristic for prompt; 1-3 output tokens
 EST_PROMPT_TOK = 60
 EST_OUT_TOK = 2
 
 
-def classify(base_url, model, text, timeout=60):
+def classify(base_url, model, text, timeout=120):
     body = json.dumps({
         "model": model,
-        "messages": [{"role": "user",
-                      "content": PROMPT.format(text=text)}],
+        "messages": [{"role": "user", "content": PROMPT.format(text=text)}],
         "max_tokens": 4, "temperature": 0,
     }).encode()
     req = urllib.request.Request(
@@ -43,34 +48,56 @@ def classify(base_url, model, text, timeout=60):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-url", default="http://localhost:8000/v1")
-    ap.add_argument("--model", default="llama-3.1-8b-instruct")
-    ap.add_argument("--n", type=int, default=200)
-    ap.add_argument("--watts", type=float, default=300.0,
-                    help="GPU board power while serving (NVML if local)")
-    ap.add_argument("--joules-per-token", type=float, default=1.8,
-                    help="published mid-range estimate for LLM inference")
+    ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
+    ap.add_argument("--model", default="llama3.2:3b")
+    ap.add_argument("--n", type=int, default=300)
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="parallel in-flight requests; 1 = sequential")
+    ap.add_argument("--watts", type=float, default=None,
+                    help="fallback only, used if power sampling unavailable")
+    ap.add_argument("--idle-seconds", type=float, default=8.0,
+                    help="idle baseline window before the run")
+    ap.add_argument("--joules-per-token", type=float, default=1.8)
     ap.add_argument("--estimate-only", action="store_true")
     args = ap.parse_args()
 
     texts, labels = make_corpus(args.n)
 
     if args.estimate_only:
-        tok_per_item = EST_PROMPT_TOK + EST_OUT_TOK
-        jpi = tok_per_item * args.joules_per_token
+        tok = EST_PROMPT_TOK + EST_OUT_TOK
+        jpi = tok * args.joules_per_token
         print("\n=== GPU+LLM (modeled, no server) ===")
-        print(f"tokens/item:      ~{tok_per_item}")
-        print(f"J/token:          {args.joules_per_token}")
-        print(f"energy:           {jpi:.1f} J/item")
+        print(f"tokens/item:      ~{tok}")
+        print(f"J/token:          {args.joules_per_token} (published)")
+        print(f"energy:           {jpi:.1f} J/item   [MODELED]")
         print(f"per 1M items:     {jpi*1e6/3.6e6:.1f} kWh")
         return
 
-    t0 = time.perf_counter()
-    correct = sum(classify(args.base_url, args.model, t) == l
-                  for t, l in zip(texts, labels))
-    dt = time.perf_counter() - t0
+    print(f"Sampling idle baseline for {args.idle_seconds:.0f}s...")
+    cpu_idle, gpu_idle = measure_idle_baselines(args.idle_seconds)
 
-    report(f"GPU+LLM ({args.model})", args.n, dt, args.watts, correct)
+    # The CPU side is not incidental here: it runs the HTTP clients, and
+    # Ollama's own server work (tokenizing, sampling, scheduling) lands on it
+    # too. GPU board power alone would undercount this row badly.
+    cpu_sampler, gpu_sampler = CpuPowerSampler(), PowerSampler()
+    cpu_sampler.start()
+    gpu_sampler.start()
+    t0 = time.perf_counter()
+    if args.concurrency > 1:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+            preds = list(ex.map(
+                lambda t: classify(args.base_url, args.model, t), texts))
+    else:
+        preds = [classify(args.base_url, args.model, t) for t in texts]
+    dt = time.perf_counter() - t0
+    cpu_sampler.stop()
+    gpu_sampler.stop()
+
+    correct = sum(p == l for p, l in zip(preds, labels))
+    report_system(f"GPU+LLM ({args.model}, concurrency={args.concurrency})",
+                  args.n, dt, correct,
+                  cpu_stats=cpu_sampler.stats, cpu_idle=cpu_idle,
+                  gpu_stats=gpu_sampler.stats, gpu_idle=gpu_idle)
 
 
 if __name__ == "__main__":
